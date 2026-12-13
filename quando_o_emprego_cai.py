@@ -15,9 +15,11 @@ Etapas:
     2. monta o índice de estresse do termômetro de recessão (27 componentes em 5 blocos) e o reconstrói em cada fim
        de mês desde 1995 e na data da leitura, só com o que estava publicado em cada data;
     3. mede a variação mensal dessazonalizada do emprego formal (Caged) e da ocupação (PME antiga, PME e PNAD
-       Contínua, emendadas), encontra as sequências de 3 meses ou mais de queda e monta, para cada origem, o rótulo
-       "a confirmação de uma sequência de quedas é divulgada nos 12 meses seguintes" e o sinal "o último mês publicado
-       caiu" (com o ajuste sazonal refeito só com o que estava publicado);
+       Contínua, emendadas) com o ajuste sazonal refeito a cada divulgação, só com os dados até ela; o evento é a
+       primeira detecção, numa divulgação, de 3 meses ou mais de queda seguidos (uma sequência já detectada que
+       reaparece depois de uma revisão não conta de novo). Monta, para cada origem, o rótulo "uma detecção é
+       divulgada nos 12 meses seguintes" e o sinal "o último mês publicado caiu"; janelas sem evento que contêm uma
+       divulgação em que a detecção não poderia ser vista (sem história para o ajuste sazonal) ficam fora;
     4. estima, na data da leitura, o logit do artigo (estresse e sinal do último mês) e a referência (frequência
        histórica dado o último mês) e calcula as probabilidades para os próximos 12 meses;
     5. desenha os gráficos.
@@ -26,9 +28,13 @@ Bibliotecas: pandas, numpy, statsmodels, matplotlib e requests (todas vêm com o
 Tempo total: de 3 a 6 minutos (1 a 3 de download, conforme as APIs, e 2 a 3 de cálculo).
 
 Os números mudam com a data: cada rodada usa tudo o que já foi publicado até o dia. No artigo, a leitura de 11/12/2026
-deu 49,0% para o emprego formal (referência: 16,3%) e 71,7% para a ocupação (referência: 59,6%). Para cortar os dados
+deu 49,0% para o emprego formal (referência: 16,3%) e 94,0% para a ocupação (referência: 95,7%). Para cortar os dados
 numa data, troque DATA_FIM abaixo. As APIs devolvem dados revisados: uma data passada não reproduz exatamente o que se
 via naquele dia.
+
+A probabilidade é a de os dados mostrarem pelo menos três quedas seguidas, sem perda mínima: a ocupação pode
+terminar os 12 meses acima do nível inicial mesmo com o evento (no artigo, isso ocorreu em 32 das 45 datas com evento
+entre 2015 e 2025, em janelas que se sobrepõem).
 
 O texto e o código são material de pesquisa, e não devem ser usados ou entendidos como recomendação de investimento.
 """
@@ -67,6 +73,7 @@ DIAS_UTEIS_PARCIAL = 22            # janela das séries diárias de média mensa
 
 # Eventos de queda do emprego
 MESES_QUEDA = 3                    # meses seguidos de queda que formam uma sequência
+JANELA_STL = 13                    # janela sazonal do STL (o artigo mostra a sensibilidade com 7)
 JUNTA_MESES = 6                    # sequências separadas por até 6 meses formam um episódio
 HORIZONTE = 12                     # meses à frente
 INICIO_ORIGENS = "1995-01-31"      # primeira origem (fim de mês) da amostra de estimação
@@ -545,7 +552,8 @@ def variacao(nivel, fonte):
     base = d.interpolate(limit_area="inside").dropna()
     if len(base) < 36:
         return pd.Series(dtype="float64")
-    d = (base - STL(base, period=12, seasonal=13, robust=True).fit().seasonal).where(d.reindex(base.index).notna())
+    d = (base - STL(base, period=12, seasonal=JANELA_STL, robust=True).fit().seasonal).where(
+        d.reindex(base.index).notna())
     if fonte != "caged":
         d = d.rolling(3).mean()
     return d.dropna()
@@ -602,18 +610,37 @@ def tabela_episodios(d, seqs):
     return pd.DataFrame(linhas)
 
 
-def estado_tempo_real(nivel, fonte, origens):
-    """Em cada origem, com o ajuste sazonal refeito só com o que estava publicado: o sinal (o último mês publicado
-    caiu), a divulgação do fim da última sequência de quedas confirmada e o último mês publicado."""
+def safras(nivel, fonte):
+    """(nível limpo, f), com f(n) = variação dessazonalizada só com as n primeiras observações: a safra da n-ésima
+    divulgação, com o ajuste sazonal refeito só com os dados até ela. Memorizada, porque o sinal do último mês e as
+    detecções usam as mesmas safras."""
     nivel = nivel.dropna().sort_index()
-    pub = divulgacao(nivel.index, ATRASO[fonte])
+    memo = {}
+
+    def f(n):
+        if n not in memo:
+            memo[n] = variacao(nivel.iloc[:n], fonte) if n else pd.Series(dtype="float64")
+        return memo[n]
+    return nivel, f
+
+
+def publicacao_fonte(meses, fonte):
+    """Divulgação de cada mês; a PNAD Contínua mensal só passou a ser divulgada em 12/3/2015."""
+    pub = divulgacao(meses, ATRASO[fonte])
     if fonte == "pnad":
         pub = pd.DatetimeIndex(np.maximum(pub.values, np.datetime64(PNAD_DIVULGADA_DESDE)))
+    return pub
+
+
+def estado_tempo_real(nivel, fonte, origens, safra):
+    """Em cada origem, com o ajuste sazonal refeito só com o que estava publicado: o sinal (o último mês publicado
+    caiu), a divulgação do fim da última sequência de quedas confirmada e o último mês publicado."""
+    pub = publicacao_fonte(nivel.index, fonte)
     memo, linhas = {}, []
     for o in origens:
         n = int((pub <= o).sum())
         if n not in memo:
-            d = variacao(nivel.iloc[:n], fonte) if n else pd.Series(dtype="float64")
+            d = safra(n)
             if not len(d):
                 memo[n] = (np.nan, pd.NaT, pd.NaT)
             else:
@@ -624,22 +651,83 @@ def estado_tempo_real(nivel, fonte, origens):
     return pd.DataFrame(linhas, index=origens)
 
 
-def rotulos(seqs, estado, ultimo_mes, atraso):
-    """Por origem: 1 se a confirmação de uma sequência de quedas (dados revisados) é divulgada em (origem, origem +
-    12 meses]. Ficam fora as origens com episódio em curso nos dados publicados até elas (uma sequência confirmada
-    cujo último mês saiu há até JUNTA_MESES meses) e as janelas que passam do último mês conhecido."""
+def deteccoes(nivel, fonte, safra, valido=None, lacunas=None):
+    """Sequências de quedas como vistas na divulgação. A cada novo mês t, com o ajuste refeito com os dados até t, há
+    detecção se as variações publicadas terminam em MESES_QUEDA ou mais quedas seguidas e a safra anterior não
+    terminava assim; revisões posteriores não a desfazem. A primeira safra com ajuste só fixa o estado. `valido(t)`:
+    os meses que contam (o trecho da fonte na série emendada da ocupação). `lacunas` recebe os meses válidos em que uma
+    detecção não poderia ser vista: sem história para o ajuste ou, na primeira safra, já terminando em sequência."""
+    linhas, ativo, atual = [], None, None
+    for n in range(1, len(nivel) + 1):
+        t = nivel.index[n - 1]
+        d = safra(n)
+        conta = valido is None or valido(t)
+        if not len(d):
+            if conta and lacunas is not None:
+                lacunas.append({"mes": t, "divulgacao": publicacao_fonte([t], fonte)[0]})
+            continue
+        if d.index[-1] != t:   # quebra da série (mês sem variação, como jan/2020 no Caged)
+            continue
+        k = 0
+        while k < len(d) and d.iloc[-1 - k] < 0 and (
+                k == 0 or (d.index[-k].to_period("M") - d.index[-1 - k].to_period("M")).n == 1):
+            k += 1
+        agora = k >= MESES_QUEDA
+        if agora and ativo is None and conta and lacunas is not None:
+            lacunas.append({"mes": t, "divulgacao": publicacao_fonte([t], fonte)[0]})
+        if agora and ativo is False and conta:
+            atual = {"inicio": d.index[-k], "confirma": t, "fim": t, "fonte": fonte}
+            linhas.append(atual)
+        elif agora and atual is not None:
+            atual["fim"] = t
+        if not agora:
+            atual = None
+        ativo = agora
+    for c in linhas:
+        c["divulgacao"] = publicacao_fonte([c["confirma"]], fonte)[0]
+        c["fim_divulgado"] = publicacao_fonte([c["fim"]], fonte)[0]
+    return linhas
+
+
+def tabela_deteccoes(linhas):
+    """Uma linha por evento. Uma detecção cuja sequência começa até o fim da última já detectada (a mesma sequência que
+    reaparece depois de uma revisão) não é um novo evento: só estende o fim da anterior. `episodio` junta os eventos
+    cujo início fica a até JUNTA_MESES meses do fim do episódio."""
+    unicas = []
+    for c in sorted(linhas, key=lambda x: x["confirma"]):
+        if unicas and c["inicio"] <= unicas[-1]["fim"]:
+            u = unicas[-1]
+            u["fim"], u["fim_divulgado"] = max(u["fim"], c["fim"]), max(u["fim_divulgado"], c["fim_divulgado"])
+            continue
+        unicas.append(dict(c))
+    saida, rotulo, fim_ep = [], None, None
+    for c in unicas:
+        if rotulo is None or (c["inicio"].to_period("M") - fim_ep.to_period("M")).n > JUNTA_MESES:
+            rotulo, fim_ep = f"{c['confirma']:%Y-%m}", c["fim"]
+        fim_ep = max(fim_ep, c["fim"])
+        saida.append({"episodio": rotulo, **c})
+    return pd.DataFrame(saida, columns=["episodio", "fonte", "inicio", "confirma", "fim", "divulgacao",
+                                        "fim_divulgado"])
+
+
+def rotulos(eventos, lacunas, estado, ultimo_mes, atraso):
+    """Por origem: 1 se um evento (detecção na divulgação) sai em (origem, origem + 12 meses]. Ficam fora as origens
+    com episódio em curso nos dados publicados até elas (uma sequência confirmada cujo último mês saiu há até
+    JUNTA_MESES meses), as janelas que passam do último mês conhecido e as janelas sem evento que contêm uma
+    divulgação em que a detecção não poderia ser vista (`lacunas`)."""
     ultimo = divulgacao([ultimo_mes], atraso)[0]
     linhas = []
     for o in estado.index:
         fim = o + pd.DateOffset(months=HORIZONTE)
         fim_pub, sinal = estado.at[o, "fim_sequencia_pub"], estado.at[o, "sinal"]
         em_curso = bool(pd.notna(fim_pub) and o <= fim_pub + pd.DateOffset(months=JUNTA_MESES))
-        janela = seqs[(seqs["divulgacao"] > o) & (seqs["divulgacao"] <= fim)]
-        valido = fim <= ultimo and not em_curso and pd.notna(sinal)
+        janela = eventos[(eventos["divulgacao"] > o) & (eventos["divulgacao"] <= fim)]
+        cego = bool(((lacunas["divulgacao"] > o) & (lacunas["divulgacao"] <= fim)).any())
+        valido = fim <= ultimo and not em_curso and pd.notna(sinal) and (len(janela) > 0 or not cego)
         linhas.append({"disponivel_em": fim + pd.Timedelta(days=atraso),
                        "alvo": float(len(janela) > 0) if valido else np.nan,
                        "episodios": tuple(dict.fromkeys(janela["episodio"])) if valido else (),
-                       "sinal": sinal, "em_curso": em_curso})
+                       "sinal": sinal, "em_curso": em_curso, "censurada": cego and not len(janela)})
     return pd.DataFrame(linhas, index=estado.index)
 
 
@@ -647,16 +735,34 @@ def rotulos(seqs, estado, ultimo_mes, atraso):
 niveis = {"caged": brutos["emprego_formal"], "pnad": brutos["pnad_ocupados"], "pme": brutos["pme_ocupados"],
           "pme_antiga": brutos["pme_antiga_ocupados"]}
 niveis = {f: s[divulgacao(s.index, ATRASO[f]) <= HOJE] for f, s in niveis.items()}
+safra = {}
+for f in list(niveis):
+    niveis[f], safra[f] = safras(niveis[f], f)
 
-print("\nRefazendo o ajuste sazonal em cada origem (sinal do último mês em tempo real)...")
+print("\nRefazendo o ajuste sazonal em cada divulgação (sinal do último mês e detecções na divulgação)...")
 t0 = time.time()
-estados = {f: estado_tempo_real(s, f, origens) for f, s in niveis.items()}
-print(f"feito em {time.time() - t0:.0f}s")
-variacoes = {f: variacao(s, f) for f, s in niveis.items()}
+estados = {f: estado_tempo_real(s, f, origens, safra[f]) for f, s in niveis.items()}
+variacoes = {f: variacao(s, f) for f, s in niveis.items()}   # série revisada, com toda a amostra (descritiva)
 
-# Emprego formal
+# Emprego formal: detecções do Caged
+lacunas = {"emprego_formal": [], "ocupacao": []}
+eventos_caged = tabela_deteccoes(deteccoes(niveis["caged"], "caged", safra["caged"],
+                                           lacunas=lacunas["emprego_formal"]))
+# Ocupação: cada mês conta na fonte que a série emendada usa para ele (PME antiga até o início da PME, PME até
+# dez/2014, PNAD Contínua a partir de jan/2015); as outras fontes só atualizam o próprio estado
+inicio_pme = variacoes["pme"].index.min()
+trechos = {"pnad": lambda t: t >= INICIO_PNAD, "pme": lambda t: inicio_pme <= t < INICIO_PNAD,
+           "pme_antiga": lambda t: t < inicio_pme}
+_linhas = []
+for f, valido in trechos.items():
+    _linhas += deteccoes(niveis[f], f, safra[f], valido=valido, lacunas=lacunas["ocupacao"])
+eventos_ocupacao = tabela_deteccoes(_linhas)
+lacunas = {a: pd.DataFrame(v, columns=["mes", "divulgacao"]).sort_values("mes", ignore_index=True)
+           for a, v in lacunas.items()}
+print(f"feito em {time.time() - t0:.0f}s")
+
+# Sequências da série revisada (descritivas: episódios e gráfico 1)
 seq_caged = tabela_sequencias(variacoes["caged"], ATRASO["caged"])
-# Ocupação: PME antiga (1991-2002), PME (2002-2014) e PNAD Contínua (2015+)
 var_ocupacao = (variacoes["pnad"][variacoes["pnad"].index >= INICIO_PNAD]
                 .combine_first(variacoes["pme"][variacoes["pme"].index < INICIO_PNAD])
                 .combine_first(variacoes["pme_antiga"]))
@@ -676,9 +782,12 @@ estado_ocupacao = pd.DataFrame([next((estados[f].loc[o] for f in ("pnad", "pme",
 fonte_sinal_ocupacao = pd.Series([next((f for f in ("pnad", "pme", "pme_antiga") if _fonte_valida(estados[f], o)),
                                        None) for o in origens], index=origens)
 
+eventos = {"emprego_formal": eventos_caged, "ocupacao": eventos_ocupacao}
 tabelas = {
-    "emprego_formal": rotulos(seq_caged, estados["caged"], variacoes["caged"].index.max(), ATRASO["caged"]),
-    "ocupacao": rotulos(seq_ocupacao, estado_ocupacao, var_ocupacao.index.max(), ATRASO["pnad"]),
+    "emprego_formal": rotulos(eventos_caged, lacunas["emprego_formal"], estados["caged"],
+                              variacoes["caged"].index.max(), ATRASO["caged"]),
+    "ocupacao": rotulos(eventos_ocupacao, lacunas["ocupacao"], estado_ocupacao, var_ocupacao.index.max(),
+                        ATRASO["pnad"]),
 }
 for t in tabelas.values():
     t["estresse"] = estresse
@@ -776,9 +885,9 @@ ax.plot(fim_mes.index, fim_mes, color=AZUL, lw=1.1, label="estresse com o que es
 ax.scatter([HOJE], [estresse[HOJE]], color=VERMELHO, s=30, zorder=5, label=f"leitura de {HOJE:%d/%m/%Y}: "
                                                                             f"{br(estresse[HOJE], 2)}")
 for alvo, estilo in (("emprego_formal", "-"), ("ocupacao", ":")):
-    for i, d in enumerate(sequencias_queda[alvo]["divulgacao"]):
+    for i, d in enumerate(eventos[alvo]["divulgacao"]):
         ax.axvline(d, color=CINZA, lw=0.8, ls=estilo,
-                   label=(f"divulgação do 3º mês de queda: {ALVOS[alvo].split(' (')[0].lower()}" if i == 0 else None))
+                   label=(f"primeira detecção de 3 quedas: {ALVOS[alvo].split(' (')[0].lower()}" if i == 0 else None))
 ax.axhline(0, color="black", lw=0.6)
 ax.set_title("Índice de estresse do termômetro de recessão (média de escores z em 5 blocos)", fontsize=11, loc="left")
 ax.legend(fontsize=8.5, frameon=False, loc="upper left")
@@ -835,7 +944,18 @@ for alvo in ALVOS:
           + ", ".join(f"{t:%m/%Y} {br(v, 2)}" for t, v in ult.items()))
     if alvo == "ocupacao":
         print(f"Fonte do sinal do último mês na data: {fonte_sinal_ocupacao[HOJE]}")
-    print("Episódios de queda (dados revisados):")
+    print("Eventos: detecções de 3 quedas seguidas na divulgação (ajuste sazonal de cada safra):")
+    ev = eventos[alvo].copy()
+    for c in ("inicio", "confirma", "fim"):
+        ev[c] = ev[c].dt.strftime("%m/%Y")
+    for c in ("divulgacao", "fim_divulgado"):
+        ev[c] = ev[c].dt.strftime("%d/%m/%Y")
+    print(ev.to_string(index=False))
+    if len(lacunas[alvo]):
+        lac = lacunas[alvo]["mes"]
+        print(f"Meses em que uma detecção não poderia ser vista (janelas sem evento que os contêm ficam fora): "
+              f"{len(lac)}, de {lac.min():%m/%Y} a {lac.max():%m/%Y}")
+    print("Episódios de queda na série revisada (descritivos):")
     ep = episodios[alvo].copy()
     for c in ("inicio", "fim"):
         ep[c] = ep[c].dt.strftime("%m/%Y")
@@ -861,8 +981,10 @@ for alvo in ALVOS:
 print("\nResumo:")
 print(resultados.loc[list(MODELOS) + ["estresse", "sinal", "origens_treino", "episodios_treino"]].to_string())
 print("\nVariáveis em memória: brutos (séries baixadas), dados (mensais), estresse (por origem), blocos_hoje,")
-print("componentes_hoje, variacoes, episodios, sequencias_queda, tabelas (rótulos e sinal por origem), treinos,")
-print("resultados, coeficientes e figuras.")
+print("componentes_hoje, variacoes, eventos (detecções na divulgação), lacunas, episodios e sequencias_queda (série")
+print("revisada), tabelas (rótulos e sinal por origem), treinos, resultados, coeficientes e figuras.")
+print("\nAtenção: o evento é a detecção de pelo menos três quedas seguidas, sem perda mínima; a ocupação pode terminar")
+print("os 12 meses acima do nível inicial mesmo com o evento.")
 
 #----------------------------------------------------------------------------------------------------------------------
 #---- Metodologia produzida por Alexandre Ywata - 11 novembro 2026
